@@ -1,0 +1,410 @@
+#!/usr/bin/env python3
+"""JSONL worker for NVIDIA Nemotron 3.5 ASR true streaming inference.
+
+The worker keeps the Hugging Face Transformers model loaded and accepts one
+16 kHz mono PCM16 session at a time on stdin. Protocol events are JSON objects,
+one per line; diagnostics go to stderr.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import queue
+import socket
+import sys
+import threading
+import time
+from typing import Any, TextIO
+
+import numpy as np
+
+DEFAULT_MODEL = "nvidia/nemotron-3.5-asr-streaming-0.6b"
+_END = object()
+
+
+class EventWriter:
+    def __init__(self, stream: TextIO = sys.stdout) -> None:
+        self._lock = threading.Lock()
+        self._stream = stream
+
+    def emit(self, payload: dict[str, Any]) -> None:
+        with self._lock:
+            print(
+                json.dumps(payload, ensure_ascii=False),
+                file=self._stream,
+                flush=True,
+            )
+
+
+class StreamingAudioSource:
+    """Blocking PCM source that exposes the slices required by the HF processor."""
+
+    def __init__(self) -> None:
+        self._chunks: queue.Queue[np.ndarray | object] = queue.Queue()
+        self._audio = np.empty(0, dtype=np.float32)
+        self._ended = False
+
+    def add_pcm16(self, pcm: bytes) -> None:
+        if len(pcm) % 2:
+            raise ValueError("PCM16 audio payload has an odd byte count")
+        samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
+        self._chunks.put(samples)
+
+    def end(self) -> None:
+        self._chunks.put(_END)
+
+    def _receive(self) -> None:
+        item = self._chunks.get()
+        if item is _END:
+            self._ended = True
+            return
+        self._audio = np.concatenate((self._audio, item))
+
+    def slice(self, start: int, end: int, *, pad_final: bool) -> np.ndarray | None:
+        while self._audio.size < end and not self._ended:
+            self._receive()
+        if self._audio.size >= end:
+            return self._audio[start:end]
+        if not self._ended or not pad_final or self._audio.size <= start:
+            return None
+        result = np.zeros(end - start, dtype=np.float32)
+        available = self._audio[start:]
+        result[: available.size] = available
+        return result
+
+    @property
+    def ended(self) -> bool:
+        return self._ended
+
+    @property
+    def sample_count(self) -> int:
+        return int(self._audio.size)
+
+
+class NemotronWorker:
+    def __init__(self, args: argparse.Namespace, writer: EventWriter) -> None:
+        try:
+            import torch
+            import transformers
+            from transformers import AutoModelForRNNT, AutoProcessor
+        except ImportError as exc:
+            raise RuntimeError(
+                "Nemotron 3.5 requires torch and transformers>=5.13.0"
+            ) from exc
+
+        version_parts = tuple(int(part) for part in transformers.__version__.split(".")[:2])
+        if version_parts < (5, 13):
+            raise RuntimeError(
+                f"transformers>=5.13.0 is required; found {transformers.__version__}"
+            )
+
+        self.torch = torch
+        self.writer = writer
+        self.args = args
+        load_started = time.monotonic()
+        self.processor = AutoProcessor.from_pretrained(args.model)
+        supported = list(self.processor.supported_num_lookahead_tokens)
+        if args.lookahead_tokens not in supported:
+            raise ValueError(
+                f"Unsupported lookahead {args.lookahead_tokens}; model supports {supported}"
+            )
+        self.processor.set_num_lookahead_tokens(args.lookahead_tokens)
+
+        model_kwargs: dict[str, Any] = {}
+        if args.dtype != "auto":
+            model_kwargs["dtype"] = getattr(torch, args.dtype)
+        if args.device == "auto":
+            model_kwargs["device_map"] = "auto"
+        else:
+            model_kwargs["device_map"] = args.device
+        self.model = AutoModelForRNNT.from_pretrained(args.model, **model_kwargs)
+        self.model.eval()
+        self.active_id: str | None = None
+        self.source: StreamingAudioSource | None = None
+        self.session_thread: threading.Thread | None = None
+
+        self.ready_event = {
+            "event": "ready",
+            "model": args.model,
+            "device": str(self.model.device),
+            "dtype": str(self.model.dtype),
+            "sample_rate": int(self.processor.feature_extractor.sampling_rate),
+            "lookahead_tokens": args.lookahead_tokens,
+            "streaming_latency_ms": int(self.processor.streaming_latency_ms),
+            "supported_streaming_latencies_ms": self.processor.supported_streaming_latencies_ms,
+            "load_s": time.monotonic() - load_started,
+        }
+        writer.emit(self.ready_event)
+
+    def attach(self, writer: EventWriter) -> None:
+        if self.session_thread is not None and self.session_thread.is_alive():
+            raise RuntimeError("Cannot replace transport during an active session")
+        self.writer = writer
+        writer.emit(self.ready_event)
+
+    def start(self, session_id: str, language: str, strip_language_tag: bool) -> None:
+        if self.session_thread is not None and self.session_thread.is_alive():
+            raise RuntimeError("A streaming session is already active")
+        self.active_id = session_id
+        self.source = StreamingAudioSource()
+        self.session_thread = threading.Thread(
+            target=self._run_session,
+            args=(session_id, language, strip_language_tag, self.source),
+            daemon=True,
+        )
+        self.session_thread.start()
+        self.writer.emit({"event": "started", "id": session_id, "language": language})
+
+    def add_audio(self, session_id: str, pcm_b64: str) -> None:
+        self._check_id(session_id)
+        assert self.source is not None
+        self.source.add_pcm16(base64.b64decode(pcm_b64, validate=True))
+
+    def end(self, session_id: str) -> None:
+        self._check_id(session_id)
+        assert self.source is not None
+        self.source.end()
+
+    def cancel(self, session_id: str) -> None:
+        self._check_id(session_id)
+        assert self.source is not None
+        self.source.end()
+
+    def _check_id(self, session_id: str) -> None:
+        if self.active_id != session_id or self.source is None:
+            raise RuntimeError(f"Session {session_id!r} is not active")
+
+    def _run_session(
+        self,
+        session_id: str,
+        language: str,
+        strip_language_tag: bool,
+        source: StreamingAudioSource,
+    ) -> None:
+        try:
+            from transformers import TextIteratorStreamer
+
+            processor = self.processor
+            sample_rate = int(processor.feature_extractor.sampling_rate)
+            first_count = int(processor.num_samples_first_audio_chunk)
+            first_audio = source.slice(0, first_count, pad_final=True)
+            if first_audio is None:
+                first_audio = np.zeros(first_count, dtype=np.float32)
+
+            first_inputs = processor(
+                first_audio,
+                sampling_rate=sample_rate,
+                is_streaming=True,
+                is_first_audio_chunk=True,
+                language=language,
+                return_tensors="pt",
+            ).to(self.model.device, dtype=self.model.dtype)
+
+            def input_features_generator():
+                yield first_inputs.input_features[
+                    :, : int(processor.num_mel_frames_first_audio_chunk), :
+                ]
+                mel_frame_idx = int(processor.num_mel_frames_first_audio_chunk)
+                hop_length = int(processor.feature_extractor.hop_length)
+                n_fft = int(processor.feature_extractor.n_fft)
+                while True:
+                    start_idx = mel_frame_idx * hop_length - n_fft // 2
+                    end_idx = start_idx + int(processor.num_samples_per_audio_chunk)
+                    chunk = source.slice(start_idx, end_idx, pad_final=True)
+                    if chunk is None:
+                        break
+                    inputs = processor(
+                        chunk,
+                        sampling_rate=sample_rate,
+                        is_streaming=True,
+                        is_first_audio_chunk=False,
+                        language=language,
+                        return_tensors="pt",
+                    ).to(self.model.device, dtype=self.model.dtype)
+                    yield inputs.input_features
+                    mel_frame_idx += int(processor.num_mel_frames_per_audio_chunk)
+                    if source.ended and end_idx >= source.sample_count:
+                        break
+
+            streamer = TextIteratorStreamer(
+                processor.tokenizer,
+                skip_special_tokens=strip_language_tag,
+            )
+            generate_kwargs = {
+                **first_inputs,
+                "input_features": input_features_generator(),
+                "streamer": streamer,
+            }
+            generation_error: list[BaseException] = []
+
+            def generate() -> None:
+                try:
+                    with self.torch.inference_mode():
+                        self.model.generate(**generate_kwargs)
+                except BaseException as exc:  # propagated after streamer termination
+                    generation_error.append(exc)
+                    try:
+                        streamer.on_finalized_text("", stream_end=True)
+                    except Exception:
+                        pass
+
+            generation_thread = threading.Thread(target=generate, daemon=True)
+            generation_thread.start()
+            transcript = ""
+            started = time.monotonic()
+            for delta in streamer:
+                transcript += delta
+                if delta:
+                    self.writer.emit(
+                        {
+                            "event": "partial",
+                            "id": session_id,
+                            "delta": delta,
+                            "text": transcript,
+                            "wall_s": time.monotonic() - started,
+                        }
+                    )
+            generation_thread.join()
+            if generation_error:
+                raise generation_error[0]
+            self.writer.emit(
+                {
+                    "event": "final",
+                    "id": session_id,
+                    "text": transcript.strip(),
+                    "wall_s": time.monotonic() - started,
+                }
+            )
+        except BaseException as exc:
+            self.writer.emit(
+                {
+                    "event": "error",
+                    "id": session_id,
+                    "fatal": False,
+                    "message": f"{type(exc).__name__}: {exc}",
+                }
+            )
+        finally:
+            self.active_id = None
+            self.source = None
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument("--device", default="auto", help="Transformers device map: auto, cuda, cpu, etc.")
+    parser.add_argument(
+        "--dtype",
+        choices=["auto", "float16", "bfloat16", "float32"],
+        default="auto",
+    )
+    parser.add_argument("--lookahead-tokens", type=int, default=3)
+    parser.add_argument(
+        "--listen",
+        metavar="HOST:PORT",
+        help="Keep the model loaded and serve sequential JSONL TCP clients",
+    )
+    return parser.parse_args()
+
+
+def handle_commands(
+    worker: NemotronWorker,
+    lines: Any,
+    *,
+    persistent: bool,
+) -> bool:
+    """Handle one protocol connection. Return true to stop the process."""
+    for line in lines:
+        try:
+            command = json.loads(line)
+            op = command.get("op")
+            session_id = str(command.get("id", "default"))
+            if op == "start":
+                worker.start(
+                    session_id,
+                    str(command.get("language", "en-US")),
+                    bool(command.get("strip_language_tag", True)),
+                )
+            elif op == "audio":
+                worker.add_audio(session_id, str(command["pcm_b64"]))
+            elif op == "end":
+                worker.end(session_id)
+            elif op == "cancel":
+                worker.cancel(session_id)
+            elif op == "shutdown":
+                if worker.source is not None:
+                    worker.source.end()
+                if worker.session_thread is not None:
+                    worker.session_thread.join(timeout=30)
+                return not persistent
+            else:
+                raise ValueError(f"Unknown operation: {op!r}")
+        except BaseException as exc:
+            worker.writer.emit(
+                {
+                    "event": "error",
+                    "id": locals().get("session_id"),
+                    "fatal": False,
+                    "message": f"{type(exc).__name__}: {exc}",
+                }
+            )
+    if worker.source is not None:
+        worker.source.end()
+    if worker.session_thread is not None:
+        worker.session_thread.join(timeout=30)
+    return False
+
+
+def parse_listen(value: str) -> tuple[str, int]:
+    host, separator, port_text = value.rpartition(":")
+    if not separator or not host:
+        raise ValueError("--listen must use HOST:PORT")
+    return host, int(port_text)
+
+
+def serve(worker: NemotronWorker, listen: str) -> int:
+    host, port = parse_listen(listen)
+    with socket.create_server((host, port), reuse_port=False) as server:
+        print(f"Nemotron TCP service listening on {host}:{port}", file=sys.stderr, flush=True)
+        while True:
+            connection, address = server.accept()
+            print(f"Client connected: {address[0]}:{address[1]}", file=sys.stderr, flush=True)
+            try:
+                with connection:
+                    reader = connection.makefile("r", encoding="utf-8")
+                    writer_stream = connection.makefile("w", encoding="utf-8")
+                    try:
+                        worker.attach(EventWriter(writer_stream))
+                        handle_commands(worker, reader, persistent=True)
+                    finally:
+                        reader.close()
+                        writer_stream.close()
+            except (BrokenPipeError, ConnectionError, OSError) as exc:
+                print(f"Client disconnected: {exc}", file=sys.stderr, flush=True)
+
+
+def main() -> int:
+    args = parse_args()
+    writer = EventWriter()
+    try:
+        worker = NemotronWorker(args, writer)
+    except BaseException as exc:
+        writer.emit(
+            {
+                "event": "error",
+                "fatal": True,
+                "message": f"{type(exc).__name__}: {exc}",
+            }
+        )
+        return 1
+
+    if args.listen:
+        return serve(worker, args.listen)
+    handle_commands(worker, sys.stdin, persistent=False)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
