@@ -63,15 +63,24 @@ class StreamingAudioSource:
         self._audio = np.concatenate((self._audio, item))
 
     def slice(self, start: int, end: int, *, pad_final: bool) -> np.ndarray | None:
-        while self._audio.size < end and not self._ended:
+        """Return a fixed window, zero-padding negative context and final audio."""
+        if end <= start:
+            raise ValueError(f"Invalid audio slice {start}:{end}")
+        required_end = max(0, end)
+        while self._audio.size < required_end and not self._ended:
             self._receive()
-        if self._audio.size >= end:
-            return self._audio[start:end]
-        if not self._ended or not pad_final or self._audio.size <= start:
+        if self._audio.size < required_end and (not self._ended or not pad_final):
+            return None
+        source_start = max(0, start)
+        source_end = min(max(0, end), self._audio.size)
+        if source_end <= source_start and self._ended and self._audio.size <= source_start:
             return None
         result = np.zeros(end - start, dtype=np.float32)
-        available = self._audio[start:]
-        result[: available.size] = available
+        if source_end > source_start:
+            destination_start = source_start - start
+            result[destination_start : destination_start + source_end - source_start] = self._audio[
+                source_start:source_end
+            ]
         return result
 
     @property
@@ -189,7 +198,11 @@ class NemotronWorker:
             processor = self.processor
             sample_rate = int(processor.feature_extractor.sampling_rate)
             first_count = int(processor.num_samples_first_audio_chunk)
-            first_audio = source.slice(0, first_count, pad_final=True)
+            # The 80 ms profile requests a 200-sample first chunk, shorter than
+            # torch.stft's FFT window. Read enough signal for feature extraction;
+            # only the processor-declared first mel frames are sent to the model.
+            first_input_count = max(first_count, int(processor.feature_extractor.n_fft))
+            first_audio = source.slice(0, first_input_count, pad_final=True)
             if first_audio is None:
                 first_audio = np.zeros(first_count, dtype=np.float32)
 
