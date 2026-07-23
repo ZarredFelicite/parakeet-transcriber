@@ -1,18 +1,17 @@
-# Parakeet Audio Transcription
+# Nemotron and Parakeet Audio Transcription
 
-This project provides a tool for audio transcription using the NVIDIA NeMo Parakeet TDT (Text-Dependent Transcription) model. It can be used via a command-line interface or as a FastAPI web server with a WebSocket endpoint for real-time streaming.
+This project provides NVIDIA Nemotron 3.5 true-streaming ASR and a legacy NeMo Parakeet server. The Nemotron process keeps one Hugging Face RNNT model loaded and shares it between a low-latency TCP stream and a FastAPI batch API.
 
-## Features
+## Nemotron features
 
-* Audio transcription using the powerful Parakeet TDT model.
-* Supports various audio (WAV, MP3) and video (MP4, MKV, AVI, MOV, WMV, FLV, WebM) formats by extracting the audio stream.
-* Automatic conversion to mono and resampling to 16kHz for compatibility with the ASR model.
-* Splits long audio files into segments for efficient processing (CLI and POST endpoint).
-* Provides both a Command-Line Interface (CLI) and a FastAPI web server mode.
-* FastAPI server includes:
-  * A POST endpoint (`/transcribe`) for batch transcription of uploaded files.
-  * A WebSocket endpoint (`/ws/transcribe`) for real-time streaming transcription.
-* Real-time transcription features advanced word stabilization and context-aware punctuation.
+* Native cache-aware streaming over JSONL TCP (`5002` by default).
+* HTTP uploads for audio or video through `/transcribe`.
+* Automatic ffmpeg extraction, mono conversion, and 16 kHz resampling.
+* Disk-backed chunk processing for long media; the default chunk length is 60 seconds.
+* RNNT token-derived absolute timestamps through `/transcribe_timestamps`.
+* Pyannote diarization through `/transcribe_diarize`.
+* ECAPA or Titanet speaker clustering through `/transcribe_cluster`.
+* One exclusive GPU lease shared by streaming and batch work, preventing concurrent model corruption or GPU overcommit.
 
 ## Getting Started
 
@@ -42,9 +41,32 @@ This project uses Nix for environment management. This simplifies the setup proc
 
 ## Usage
 
-Once you are in the Nix development environment (`nix develop`), you can use the script in two modes:
+### Combined Nemotron server
 
-### CLI Mode
+```bash
+python nemotron_stream_runner.py \
+  --listen 0.0.0.0:5002 \
+  --http-listen 0.0.0.0:5001 \
+  --lookahead-tokens 0 \
+  --segment-length 60
+```
+
+The equivalent flake app is `nix run .#nemotron`. Do not use multiple Uvicorn workers: each worker would load another model. One streaming or HTTP GPU job runs at a time; waiting HTTP jobs return `503` after `--batch-wait-timeout`.
+
+HTTP uploads use multipart field `audio_file`:
+
+```bash
+curl -F 'audio_file=@recording.mp4' http://localhost:5001/transcribe
+curl -F 'audio_file=@recording.wav' http://localhost:5001/transcribe_timestamps
+curl -F 'audio_file=@meeting.mkv' http://localhost:5001/transcribe_diarize
+curl -F 'audio_file=@meeting.wav' 'http://localhost:5001/transcribe_cluster?model=ecapa'
+```
+
+Optional query parameters are `language` and `segment_length_sec`. `/transcribe_cluster` also accepts `model=ecapa|titanet` and `name_labels=true`. Diarization requires `HUGGINGFACE_ACCESS_TOKEN` or `HF_TOKEN`; label naming requires `OPENAI_API_KEY`.
+
+The TCP protocol accepts JSONL `start`, base64 PCM16 `audio`, `end`, and `cancel` operations and emits `ready`, `started`, `partial`, `final`, and `error` events. Audio must be mono PCM16 at 16 kHz.
+
+### Legacy Parakeet CLI
 
 To transcribe a single audio or video file from the command line:
 
@@ -60,7 +82,7 @@ You can also specify the segment length for processing using the `--segment_leng
 python parakeet.py my_audio.mp3 --segment_length 30 --verbose
 ```
 
-### Server Mode
+### Legacy Parakeet server
 
 To run the transcription as a FastAPI web server, you can use the `start` script defined in `flake.nix`, which is the recommended method:
 
@@ -139,27 +161,23 @@ The Nix environment provides all necessary dependencies. However, if you run the
 
 ## Project Structure
 
-* `parakeet.py`: The main script containing the CLI and FastAPI server logic.
-* `client.py`: An example client for the real-time streaming WebSocket endpoint.
-* `flake.nix`: The Nix flake for managing the development environment and dependencies.
-* `pyproject.toml`: Defines the Python project metadata and dependencies.
-* `README.md`: You are here!
+* `nemotron_stream_runner.py`: Persistent Nemotron model and native TCP streaming transport.
+* `nemotron_batch_api.py`: Media conversion, chunked inference, timestamps, diarization, clustering, and HTTP routes.
+* `parakeet.py`: Legacy Parakeet CLI and FastAPI server.
+* `client.py`: Legacy Parakeet WebSocket example client.
+* `tests/`: Batch media, timestamp, speaker, and HTTP contract tests.
+* `flake.nix`: Nix development environment and server apps.
 
 ## Dependencies
 
 The main Python dependencies are managed via `pyproject.toml` and installed by `uv` within the Nix development shell:
 
-* `numpy`
-* `torch`
-* `Cython`
-* `packaging`
-* `nemo_toolkit['asr']`
-* `fastapi`
-* `uvicorn[standard]` (for WebSocket support)
-* `pydub`
-* `python-multipart` (for FastAPI file uploads)
-* `websockets` (though `uvicorn[standard]` should cover this for server-side)
-* `pyaudio` (for `client.py`)
+* `torch` and `transformers>=5.13.0` for Nemotron
+* `fastapi`, `uvicorn[standard]`, and `python-multipart` for HTTP uploads
+* `pyannote.audio` for diarization and ECAPA embeddings
+* `hdbscan` and `scikit-learn` for speaker clustering
+* `nemo_toolkit['asr']` for legacy Parakeet and Titanet support
+* `numpy`, `soundfile`, `pydub`, `websockets`, and `pyaudio`
 
 System-level dependencies, including CUDA and FFmpeg, are handled by the Nix environment defined in `flake.nix`.
 

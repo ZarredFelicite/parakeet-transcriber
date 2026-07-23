@@ -1,25 +1,28 @@
 [project]
 name = "nix-python-devenv"
 version = "0.1.0"
-description = "Example project with working C bindings!"
+description = "Persistent Nemotron and Parakeet speech transcription services"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "numpy<2.0",
     "torch",
+    "transformers>=5.13.0",
     "Cython",
     "packaging",
     "nemo_toolkit['asr']",
     "fastapi",
-    "uvicorn",
+    "uvicorn[standard]",
     "python-multipart",
     "pyaudio",
     "websockets",
     "webrtcvad",
     "evdev-binary",
     "pyannote.audio",
-    "dotenv",
+    "python-dotenv",
     "hdbscan",
     "matplotlib",
+    "requests",
     "scikit-learn",
+    "soundfile",
 ]
