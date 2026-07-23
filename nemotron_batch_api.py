@@ -44,10 +44,22 @@ def _patch_pyannote_huggingface_hub() -> None:
         return
 
     def compatible_download(*args: Any, **kwargs: Any) -> Any:
+        from huggingface_hub.errors import RemoteEntryNotFoundError
+
         legacy_token = kwargs.pop("use_auth_token", None)
         if legacy_token is not None and "token" not in kwargs:
             kwargs["token"] = legacy_token
-        return hf_hub_download(*args, **kwargs)
+        try:
+            return hf_hub_download(*args, **kwargs)
+        except RemoteEntryNotFoundError as exc:
+            filename = kwargs.get("filename")
+            if filename is None and len(args) > 1:
+                filename = args[1]
+            # SpeechBrain treats its default custom.py as optional, but 1.x Hub
+            # raises a typed 404 where SpeechBrain 1.0 expects ValueError.
+            if filename == "custom.py":
+                raise ValueError("Optional SpeechBrain custom.py not found") from exc
+            raise
 
     compatible_download._nemotron_legacy_auth_compat = True  # type: ignore[attr-defined]
     # SpeechBrain looks up this module attribute at call time, unlike pyannote's
