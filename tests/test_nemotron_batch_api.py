@@ -1,0 +1,224 @@
+import contextlib
+import tempfile
+import unittest
+import wave
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+from fastapi.testclient import TestClient
+
+from nemotron_batch_api import (
+    BatchService,
+    annotate_segments_with_speakers,
+    cluster_embeddings,
+    convert_media_to_wav,
+    create_app,
+    iter_wav_chunks,
+    join_consecutive_segments_by_speaker,
+    token_timestamps_to_segments,
+)
+
+
+def write_wav(
+    path: Path,
+    *,
+    seconds: float = 2.0,
+    sample_rate: int = 8000,
+    channels: int = 2,
+) -> None:
+    frame_count = int(seconds * sample_rate)
+    time = np.arange(frame_count, dtype=np.float32) / sample_rate
+    signal = (np.sin(2 * np.pi * 220 * time) * 12000).astype("<i2")
+    samples = (
+        np.column_stack([signal, signal // 2]).reshape(-1)
+        if channels == 2
+        else signal
+    )
+    with wave.open(str(path), "wb") as output:
+        output.setnchannels(channels)
+        output.setsampwidth(2)
+        output.setframerate(sample_rate)
+        output.writeframes(samples.tobytes())
+
+
+class FakeTurn:
+    def __init__(self, start: float, end: float) -> None:
+        self.start = start
+        self.end = end
+
+
+class FakeDiarization:
+    def itertracks(self, *, yield_label: bool):
+        assert yield_label
+        yield FakeTurn(0.0, 1.4), None, "SPEAKER_00"
+        yield FakeTurn(1.4, 3.0), None, "SPEAKER_01"
+
+
+class FakeBatch(dict):
+    def to(self, *_args, **_kwargs):
+        return self
+
+
+class FakeProcessor:
+    feature_extractor = SimpleNamespace(sampling_rate=16000)
+
+    def __call__(self, *_args, **_kwargs):
+        return FakeBatch()
+
+    def decode(self, _sequences, *, durations=None, **_kwargs):
+        if durations is None:
+            return ["hello world"]
+        return ["hello world"], [
+            [
+                {"token": "hello", "start": 0.1, "end": 0.4},
+                {"token": " world", "start": 0.5, "end": 0.9},
+            ]
+        ]
+
+
+class FakeModel:
+    device = "cpu"
+    dtype = "float32"
+
+    def generate(self, **_kwargs):
+        return SimpleNamespace(sequences=[1], durations=[1])
+
+
+class FakeWorker:
+    def __init__(self) -> None:
+        self.batch_processor = FakeProcessor()
+        self.model = FakeModel()
+        self.torch = SimpleNamespace(inference_mode=contextlib.nullcontext)
+        self.args = SimpleNamespace(model="fake-nemotron")
+        self.active_id = None
+        self.lease_count = 0
+
+    @contextlib.contextmanager
+    def inference_lease(self, _timeout):
+        self.lease_count += 1
+        yield
+
+
+class MediaTests(unittest.TestCase):
+    def test_ffmpeg_normalizes_and_chunks_audio(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "stereo-8k.wav"
+            normalized = Path(directory) / "normalized.wav"
+            write_wav(source)
+            convert_media_to_wav(source, normalized)
+
+            with wave.open(str(normalized), "rb") as result:
+                self.assertEqual(result.getnchannels(), 1)
+                self.assertEqual(result.getsampwidth(), 2)
+                self.assertEqual(result.getframerate(), 16000)
+
+            chunks = list(iter_wav_chunks(normalized, 0.75))
+            self.assertEqual(len(chunks), 3)
+            self.assertAlmostEqual(chunks[0][1], 0.0)
+            self.assertAlmostEqual(chunks[1][1], 0.75)
+            self.assertAlmostEqual(chunks[2][2], 0.5, places=2)
+
+    def test_token_timestamps_group_on_silence_and_punctuation(self):
+        timestamps = [
+            {"token": "Hello", "start": 0.2, "end": 0.3},
+            {"token": " world.", "start": 0.4, "end": 0.5},
+            {"token": " Again", "start": 1.5, "end": 1.7},
+            {"token": " now", "start": 1.8, "end": 2.2},
+        ]
+        segments = token_timestamps_to_segments(
+            timestamps,
+            absolute_offset=10,
+            audio_duration=2.0,
+        )
+        self.assertEqual([item["text"] for item in segments], ["Hello world.", "Again now"])
+        self.assertEqual(segments[0]["start"], 10.2)
+        self.assertEqual(segments[-1]["end"], 12.0)
+
+
+class SpeakerTests(unittest.TestCase):
+    def test_diarization_annotation_and_join(self):
+        asr = [
+            {"start": 0.1, "end": 1.0, "text": "one"},
+            {"start": 1.0, "end": 1.3, "text": "two"},
+            {"start": 1.5, "end": 2.0, "text": "three"},
+        ]
+        annotated = annotate_segments_with_speakers(asr, FakeDiarization())
+        joined = join_consecutive_segments_by_speaker(annotated)
+        self.assertEqual([item["speaker"] for item in joined], ["SPEAKER_00", "SPEAKER_01"])
+        self.assertEqual(joined[0]["text"], "one two")
+        self.assertEqual(len(joined[0]["segments"]), 2)
+
+    def test_cluster_empty_and_single(self):
+        self.assertEqual(cluster_embeddings([]), [])
+        self.assertEqual(cluster_embeddings([np.ones(3)]), [0])
+
+
+class BatchServiceTests(unittest.TestCase):
+    def test_long_wav_is_transcribed_in_chunks_with_absolute_timestamps(self):
+        worker = FakeWorker()
+        service = BatchService(worker, segment_length_sec=1)
+        with tempfile.TemporaryDirectory() as directory:
+            wav_path = Path(directory) / "normalized.wav"
+            write_wav(wav_path, seconds=2.2, sample_rate=16000, channels=1)
+            text, segments = service._transcribe_wav_locked(
+                wav_path,
+                language="en-US",
+                segment_length_sec=1,
+            )
+        self.assertEqual(text, "hello world hello world hello world")
+        self.assertEqual(len(segments), 3)
+        self.assertAlmostEqual(segments[1]["start"], 1.1)
+        self.assertAlmostEqual(segments[2]["end"], 2.2)
+
+
+class HttpContractTests(unittest.TestCase):
+    def test_upload_contracts(self):
+        worker = FakeWorker()
+
+        class FakeService:
+            def __init__(self):
+                self.worker = worker
+
+            def transcribe(self, path, **_kwargs):
+                self.saved = Path(path).read_bytes()
+                return "test transcript", [
+                    {"start": 0.0, "end": 1.0, "text": "test transcript"}
+                ]
+
+            def transcribe_diarize(self, _path, **_kwargs):
+                return [{"speaker": "SPEAKER_00", "text": "test"}]
+
+            def transcribe_cluster(self, _path, **_kwargs):
+                return {"segments": [{"speaker": "speaker_1", "text": "test"}]}
+
+        service = FakeService()
+        client = TestClient(create_app(service))
+        files = {"audio_file": ("sample.mp3", b"media", "audio/mpeg")}
+
+        response = client.post("/transcribe", files=files)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"transcription": "test transcript"})
+        self.assertEqual(service.saved, b"media")
+
+        response = client.post("/transcribe_timestamps", files=files)
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("segments", response.json())
+
+        response = client.post("/transcribe_diarize", files=files)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["segments"][0]["speaker"], "SPEAKER_00")
+
+        response = client.post("/transcribe_cluster?model=ecapa", files=files)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["segments"][0]["speaker"], "speaker_1")
+
+        self.assertEqual(client.post("/transcribe").status_code, 422)
+        self.assertEqual(
+            client.post("/transcribe_cluster?model=invalid", files=files).status_code,
+            422,
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -10,15 +10,18 @@ from __future__ import annotations
 
 import argparse
 import base64
+from contextlib import contextmanager
 import json
 import queue
 import socket
 import sys
 import threading
 import time
-from typing import Any, TextIO
+from typing import Any, Iterator, TextIO
 
 import numpy as np
+
+from nemotron_batch_api import BatchService, InferenceBusyError, create_app
 
 DEFAULT_MODEL = "nvidia/nemotron-3.5-asr-streaming-0.6b"
 _END = object()
@@ -120,6 +123,9 @@ class NemotronWorker:
                 f"Unsupported lookahead {args.lookahead_tokens}; model supports {supported}"
             )
         self.processor.set_num_lookahead_tokens(args.lookahead_tokens)
+        # Streaming lookahead mutates processor state, so batch inference uses a
+        # separate processor while sharing the expensive model weights.
+        self.batch_processor = AutoProcessor.from_pretrained(args.model)
 
         model_kwargs: dict[str, Any] = {}
         if args.dtype != "auto":
@@ -133,6 +139,8 @@ class NemotronWorker:
         self.active_id: str | None = None
         self.source: StreamingAudioSource | None = None
         self.session_thread: threading.Thread | None = None
+        self._state_lock = threading.Lock()
+        self._inference_lock = threading.Lock()
 
         self.ready_event = {
             "event": "ready",
@@ -148,42 +156,61 @@ class NemotronWorker:
         writer.emit(self.ready_event)
 
     def attach(self, writer: EventWriter) -> None:
-        if self.session_thread is not None and self.session_thread.is_alive():
-            raise RuntimeError("Cannot replace transport during an active session")
-        self.writer = writer
+        with self._state_lock:
+            if self.session_thread is not None and self.session_thread.is_alive():
+                raise RuntimeError("Cannot replace transport during an active session")
+            self.writer = writer
         writer.emit(self.ready_event)
 
+    @contextmanager
+    def inference_lease(self, timeout_sec: float) -> Iterator[None]:
+        acquired = self._inference_lock.acquire(timeout=max(0.0, timeout_sec))
+        if not acquired:
+            raise InferenceBusyError(
+                f"ASR model remained busy for {timeout_sec:g} seconds"
+            )
+        try:
+            yield
+        finally:
+            self._inference_lock.release()
+
     def start(self, session_id: str, language: str, strip_language_tag: bool) -> None:
-        if self.session_thread is not None and self.session_thread.is_alive():
-            raise RuntimeError("A streaming session is already active")
-        self.active_id = session_id
-        self.source = StreamingAudioSource()
-        self.session_thread = threading.Thread(
-            target=self._run_session,
-            args=(session_id, language, strip_language_tag, self.source),
-            daemon=True,
-        )
-        self.session_thread.start()
+        with self._state_lock:
+            if self.session_thread is not None and self.session_thread.is_alive():
+                raise RuntimeError("A streaming session is already active")
+            if not self._inference_lock.acquire(blocking=False):
+                raise InferenceBusyError("ASR model is serving a batch request")
+            self.active_id = session_id
+            self.source = StreamingAudioSource()
+            self.session_thread = threading.Thread(
+                target=self._run_session,
+                args=(session_id, language, strip_language_tag, self.source),
+                daemon=True,
+            )
+            try:
+                self.session_thread.start()
+            except BaseException:
+                self.active_id = None
+                self.source = None
+                self._inference_lock.release()
+                raise
         self.writer.emit({"event": "started", "id": session_id, "language": language})
 
+    def _active_source(self, session_id: str) -> StreamingAudioSource:
+        with self._state_lock:
+            if self.active_id != session_id or self.source is None:
+                raise RuntimeError(f"Session {session_id!r} is not active")
+            return self.source
+
     def add_audio(self, session_id: str, pcm_b64: str) -> None:
-        self._check_id(session_id)
-        assert self.source is not None
-        self.source.add_pcm16(base64.b64decode(pcm_b64, validate=True))
+        source = self._active_source(session_id)
+        source.add_pcm16(base64.b64decode(pcm_b64, validate=True))
 
     def end(self, session_id: str) -> None:
-        self._check_id(session_id)
-        assert self.source is not None
-        self.source.end()
+        self._active_source(session_id).end()
 
     def cancel(self, session_id: str) -> None:
-        self._check_id(session_id)
-        assert self.source is not None
-        self.source.end()
-
-    def _check_id(self, session_id: str) -> None:
-        if self.active_id != session_id or self.source is None:
-            raise RuntimeError(f"Session {session_id!r} is not active")
+        self._active_source(session_id).end()
 
     def _run_session(
         self,
@@ -204,7 +231,7 @@ class NemotronWorker:
             first_input_count = max(first_count, int(processor.feature_extractor.n_fft))
             first_audio = source.slice(0, first_input_count, pad_final=True)
             if first_audio is None:
-                first_audio = np.zeros(first_count, dtype=np.float32)
+                first_audio = np.zeros(first_input_count, dtype=np.float32)
 
             first_inputs = processor(
                 first_audio,
@@ -300,8 +327,10 @@ class NemotronWorker:
                 }
             )
         finally:
-            self.active_id = None
-            self.source = None
+            with self._state_lock:
+                self.active_id = None
+                self.source = None
+            self._inference_lock.release()
 
 
 def parse_args() -> argparse.Namespace:
@@ -319,6 +348,26 @@ def parse_args() -> argparse.Namespace:
         metavar="HOST:PORT",
         help="Keep the model loaded and serve sequential JSONL TCP clients",
     )
+    parser.add_argument(
+        "--http-listen",
+        metavar="HOST:PORT",
+        help="Also expose batch upload, timestamp, and speaker HTTP endpoints",
+    )
+    parser.add_argument(
+        "--segment-length",
+        type=float,
+        default=60,
+        help="Maximum batch ASR chunk length in seconds (default: 60)",
+    )
+    parser.add_argument("--batch-language", default="en-US")
+    parser.add_argument(
+        "--batch-wait-timeout",
+        type=float,
+        default=30,
+        help="Seconds an HTTP request waits for the shared ASR/GPU lease",
+    )
+    parser.add_argument("--media-timeout", type=float, default=3600)
+    parser.add_argument("--max-new-tokens", type=int, default=4096)
     return parser.parse_args()
 
 
@@ -413,6 +462,34 @@ def main() -> int:
         )
         return 1
 
+    if args.http_listen:
+        import uvicorn
+
+        service = BatchService(
+            worker,
+            segment_length_sec=args.segment_length,
+            language=args.batch_language,
+            lock_timeout_sec=args.batch_wait_timeout,
+            media_timeout_sec=args.media_timeout,
+            max_new_tokens=args.max_new_tokens,
+        )
+        app = create_app(service)
+        if args.listen:
+            tcp_thread = threading.Thread(
+                target=serve,
+                args=(worker, args.listen),
+                name="nemotron-tcp",
+                daemon=True,
+            )
+            tcp_thread.start()
+        http_host, http_port = parse_listen(args.http_listen)
+        print(
+            f"Nemotron HTTP service listening on {http_host}:{http_port}",
+            file=sys.stderr,
+            flush=True,
+        )
+        uvicorn.run(app, host=http_host, port=http_port, workers=1)
+        return 0
     if args.listen:
         return serve(worker, args.listen)
     handle_commands(worker, sys.stdin, persistent=False)
