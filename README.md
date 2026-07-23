@@ -10,7 +10,7 @@ This project provides NVIDIA Nemotron 3.5 true-streaming ASR and a legacy NeMo P
 * Disk-backed chunk processing for long media; the default chunk length is 60 seconds.
 * RNNT token-derived absolute timestamps through `/transcribe_timestamps`.
 * Pyannote diarization through `/transcribe_diarize`.
-* ECAPA or Titanet speaker clustering through `/transcribe_cluster`.
+* ECAPA speaker clustering through `/transcribe_cluster`; Titanet is available when NeMo is installed separately.
 * One exclusive GPU lease shared by streaming and batch work, preventing concurrent model corruption or GPU overcommit.
 
 ## Getting Started
@@ -67,98 +67,9 @@ Optional query parameters are `language` and `segment_length_sec`. Long-file chu
 
 The TCP protocol accepts JSONL `start`, base64 PCM16 `audio`, `end`, and `cancel` operations and emits `ready`, `started`, `partial`, `final`, and `error` events. Audio must be mono PCM16 at 16 kHz.
 
-### Legacy Parakeet CLI
+### Legacy Parakeet code
 
-To transcribe a single audio or video file from the command line:
-
-```bash
-python parakeet.py [input_file_path]
-```
-
-Replace `[input_file_path]` with the path to your audio (WAV, MP3) or video (MP4, MKV, AVI, MOV, WMV, FLV) file.
-
-You can also specify the segment length for processing using the `--segment_length` argument (default is 60 seconds), and enable verbose logging with `--verbose`:
-
-```bash
-python parakeet.py my_audio.mp3 --segment_length 30 --verbose
-```
-
-### Legacy Parakeet server
-
-To run the transcription as a FastAPI web server, you can use the `start` script defined in `flake.nix`, which is the recommended method:
-
-```bash
-nix run .#parakeet
-```
-
-This will start the server on `http://0.0.0.0:5001` by default.
-
-Alternatively, you can run the script directly:
-
-```bash
-python parakeet.py --server
-```
-
-By default, the server will run on `http://0.0.0.0:5000`. You can customize the host, port, segment length for POST requests, and verbosity:
-
-```bash
-python parakeet.py --server --host 127.0.0.1 --port 8000 --segment_length 45 --verbose
-```
-
-The server exposes two main endpoints:
-
-#### 1. POST `/transcribe`
-
-Accepts POST requests with an audio or video file in the `audio_file` form data field for batch transcription.
-
-Example using `curl`:
-
-```bash
-curl -X POST -F "audio_file=@/path/to/your/input_file.mp4" http://127.0.0.1:5000/transcribe
-```
-
-Replace `.mp4` with the actual file extension of your audio or video file.
-
-The server will return a JSON response containing the transcription:
-
-```json
-{
-  "transcription": "Your transcribed text here."
-}
-```
-
-If an error occurs, the response will contain an "error" field.
-
-#### 2. WebSocket `/ws/transcribe`
-
-Provides a WebSocket endpoint for real-time streaming transcription. This is ideal for applications that need to process audio as it is being recorded or streamed.
-
-**How it Works:**
-
-The client establishes a WebSocket connection to `ws://<host>:<port>/ws/transcribe`. It can pass `chunk_duration_ms` and `verbose` as query parameters. The client then streams audio chunks (16-bit, 16kHz, mono PCM). The server transcribes the audio, applying word stabilization and contextual punctuation, and sends back confirmed words in real-time.
-
-### Client Script for Streaming (`client.py`)
-
-A client script, `client.py`, is provided to demonstrate how to stream audio from a microphone to the WebSocket endpoint (`/ws/transcribe`).
-
-**Prerequisites:**
-
-The Nix environment provides all necessary dependencies. However, if you run the client outside of the managed environment, you may need to install `portaudio`:
-
-* On Debian/Ubuntu: `sudo apt-get install portaudio19-dev`
-* On macOS (using Homebrew): `brew install portaudio`
-
-**Usage:**
-
-1. Make sure the server is running (`nix run .#parakeet` or `python parakeet.py --server`).
-
-2. Run the client script:
-
-   ```bash
-   python client.py
-   ```
-
-   The script will start recording from your default microphone and stream the audio to the server. It will print the transcribed words as they are received. The client automatically stops after 5 seconds of silence. The WebSocket URI is configurable and defaults to `ws://localhost:5000/ws/transcribe?chunk_duration_ms=250`.
+`parakeet.py` and `client.py` remain for reference. NeMo 2.3 requires Transformers 4.51–4.52, while Nemotron requires Transformers 5.13 or newer, so Parakeet must run in a separate virtual environment and is intentionally excluded from the Nemotron `pyproject.toml` environment.
 
 ## Project Structure
 
@@ -177,7 +88,7 @@ The main Python dependencies are managed via `pyproject.toml` and installed by `
 * `fastapi`, `uvicorn[standard]`, and `python-multipart` for HTTP uploads
 * `pyannote.audio` for diarization and ECAPA embeddings
 * `hdbscan` and `scikit-learn` for speaker clustering
-* `nemo_toolkit['asr']` for legacy Parakeet and Titanet support
+* NeMo is intentionally separate; install it only in a legacy Parakeet/Titanet environment
 * `numpy`, `soundfile`, `pydub`, `websockets`, and `pyaudio`
 
 System-level dependencies, including CUDA and FFmpeg, are handled by the Nix environment defined in `flake.nix`.

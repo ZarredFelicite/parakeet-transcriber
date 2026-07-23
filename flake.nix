@@ -41,12 +41,6 @@
         python = pkgs.python310.withPackages (ps: with ps; [
         ]);
 
-        startParakeet = pkgs.writeScriptBin "start-parakeet" ''
-          #!/usr/bin/env sh
-          echo 'Running Parakeet STT server'
-          python parakeet.py --server --port 5001
-        '';
-
         startNemotron = pkgs.writeScriptBin "start-nemotron" ''
           #!/usr/bin/env sh
           echo 'Running Nemotron streaming and batch STT server'
@@ -72,7 +66,7 @@
       in {
         devShells.default = pkgs.mkShell {
           inherit buildInputs;
-          packages = devTools ++ [ python startParakeet startNemotron ];
+          packages = devTools ++ [ python startNemotron ];
 
           # Provide run-time libs automatically
           LD_LIBRARY_PATH = env.LD_LIBRARY_PATH;
@@ -92,6 +86,5 @@
 
           '';
         };
-        apps.parakeet = { type = "app"; program = "${startParakeet}/bin/start-parakeet"; };
       });
 }
