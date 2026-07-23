@@ -35,9 +35,12 @@ def _patch_pyannote_huggingface_hub() -> None:
     """Translate pyannote 3.x's legacy Hub authentication keyword."""
     import importlib
     import inspect
-    from huggingface_hub import hf_hub_download
+    import huggingface_hub
 
+    hf_hub_download = huggingface_hub.hf_hub_download
     if "use_auth_token" in inspect.signature(hf_hub_download).parameters:
+        return
+    if getattr(hf_hub_download, "_nemotron_legacy_auth_compat", False):
         return
 
     def compatible_download(*args: Any, **kwargs: Any) -> Any:
@@ -46,6 +49,10 @@ def _patch_pyannote_huggingface_hub() -> None:
             kwargs["token"] = legacy_token
         return hf_hub_download(*args, **kwargs)
 
+    compatible_download._nemotron_legacy_auth_compat = True  # type: ignore[attr-defined]
+    # SpeechBrain looks up this module attribute at call time, unlike pyannote's
+    # direct imports patched below.
+    huggingface_hub.hf_hub_download = compatible_download
     for module_name in (
         "pyannote.audio.core.model",
         "pyannote.audio.core.pipeline",
