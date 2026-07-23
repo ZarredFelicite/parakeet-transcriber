@@ -21,7 +21,12 @@ from typing import Any, Iterator, TextIO
 
 import numpy as np
 
-from nemotron_batch_api import BatchService, InferenceBusyError, create_app
+from nemotron_batch_api import (
+    BatchService,
+    InferenceBusyError,
+    ParakeetProxyBatchService,
+    create_app,
+)
 
 DEFAULT_MODEL = "nvidia/nemotron-3.5-asr-streaming-0.6b"
 DEFAULT_MODEL_REVISION = "f3d333391852ba876df169dcc9ba902d25b6ab0b"
@@ -425,6 +430,13 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--batch-language", default="en-US")
     parser.add_argument(
+        "--batch-backend-url",
+        help=(
+            "Route HTTP batch endpoints to an internal Parakeet worker, "
+            "for example http://127.0.0.1:5003"
+        ),
+    )
+    parser.add_argument(
         "--batch-wait-timeout",
         type=float,
         default=30,
@@ -540,15 +552,23 @@ def main() -> int:
     if args.http_listen:
         import uvicorn
 
-        service = BatchService(
-            worker,
-            segment_length_sec=args.segment_length,
-            chunk_overlap_sec=args.chunk_overlap,
-            language=args.batch_language,
-            lock_timeout_sec=args.batch_wait_timeout,
-            media_timeout_sec=args.media_timeout,
-            max_new_tokens=args.max_new_tokens,
-        )
+        if args.batch_backend_url:
+            service = ParakeetProxyBatchService(
+                worker,
+                args.batch_backend_url,
+                lock_timeout_sec=args.batch_wait_timeout,
+                request_timeout_sec=args.media_timeout,
+            )
+        else:
+            service = BatchService(
+                worker,
+                segment_length_sec=args.segment_length,
+                chunk_overlap_sec=args.chunk_overlap,
+                language=args.batch_language,
+                lock_timeout_sec=args.batch_wait_timeout,
+                media_timeout_sec=args.media_timeout,
+                max_new_tokens=args.max_new_tokens,
+            )
         app = create_app(service)
         if args.listen:
             tcp_thread = threading.Thread(

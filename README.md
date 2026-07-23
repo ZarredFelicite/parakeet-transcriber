@@ -1,17 +1,20 @@
 # Nemotron and Parakeet Audio Transcription
 
-This project provides NVIDIA Nemotron 3.5 true-streaming ASR and a legacy NeMo Parakeet server. The Nemotron process keeps one Hugging Face RNNT model loaded and shares it between a low-latency TCP stream and a FastAPI batch API.
+This project combines two specialized NVIDIA ASR models behind one service:
 
-## Nemotron features
+* **Nemotron 3.5 ASR 0.6B** provides low-latency, cache-aware TCP streaming.
+* **Parakeet TDT 0.6B v2** provides higher-recall English batch transcription.
 
-* Native cache-aware streaming over JSONL TCP (`5002` by default).
-* HTTP uploads for audio or video through `/transcribe`.
+The models run in separate processes so their Python dependencies remain isolated. The public Nemotron process proxies HTTP uploads to an internal Parakeet worker while holding one exclusive cross-model GPU lease.
+
+## Features
+
+* Native Nemotron streaming over JSONL TCP (`5002` by default).
+* One public HTTP API (`5001`) backed by Parakeet for `/transcribe`, `/transcribe_timestamps`, `/transcribe_diarize`, and `/transcribe_cluster`.
 * Automatic ffmpeg extraction, mono conversion, and 16 kHz resampling.
-* Disk-backed chunk processing for long media; the default chunk length is 60 seconds.
-* RNNT token-derived absolute timestamps through `/transcribe_timestamps`.
-* Pyannote diarization through `/transcribe_diarize`.
-* ECAPA speaker clustering through `/transcribe_cluster`; Titanet is available when NeMo is installed separately.
-* One exclusive GPU lease shared by streaming and batch work, preventing concurrent model corruption or GPU overcommit.
+* Disk-backed, overlapping long-file chunks with absolute Parakeet timestamps.
+* Pyannote diarization and ECAPA or Titanet speaker clustering.
+* Bounded concurrency: streaming and batch inference never execute on the GPU simultaneously.
 
 ## Getting Started
 
@@ -41,18 +44,28 @@ This project uses Nix for environment management. This simplifies the setup proc
 
 ## Usage
 
-### Combined Nemotron server
+### Hybrid server
+
+Start the internal Parakeet worker from its NeMo-capable environment:
+
+```bash
+<parakeet-venv>/bin/python parakeet_batch_server.py \
+  --listen 127.0.0.1:5003 \
+  --segment-length 60 \
+  --chunk-overlap 2
+```
+
+Then start the public Nemotron service:
 
 ```bash
 python nemotron_stream_runner.py \
   --listen 0.0.0.0:5002 \
   --http-listen 0.0.0.0:5001 \
-  --lookahead-tokens 0 \
-  --segment-length 60 \
-  --chunk-overlap 2
+  --batch-backend-url http://127.0.0.1:5003 \
+  --lookahead-tokens 0
 ```
 
-Inside `nix develop`, `start-nemotron` runs the same defaults and forwards additional arguments. Do not use multiple Uvicorn workers: each worker would load another model. One streaming or HTTP GPU job runs at a time; waiting HTTP jobs return `503` after `--batch-wait-timeout`.
+Do not use multiple Uvicorn workers: each worker would load another model. The public service holds the Nemotron inference lease for the complete proxied Parakeet request. Waiting jobs return `503` after `--batch-wait-timeout`.
 
 HTTP uploads use multipart field `audio_file`:
 
@@ -63,18 +76,19 @@ curl -F 'audio_file=@meeting.mkv' http://localhost:5001/transcribe_diarize
 curl -F 'audio_file=@meeting.wav' 'http://localhost:5001/transcribe_cluster?model=ecapa'
 ```
 
-Optional query parameters are `language` and `segment_length_sec`. Long-file chunks include overlap and retain only whole words emitted inside each non-overlapping core, avoiding duplicated or cut boundary words. `/transcribe_cluster` also accepts `model=ecapa|titanet`, `name_labels=true`, and `plot_embeddings=true`. Diarization requires `HUGGINGFACE_ACCESS_TOKEN` or `HF_TOKEN`; label naming requires `OPENAI_API_KEY`.
+Optional query parameters are `language` and `segment_length_sec`; Parakeet accepts English language values only. Long-file chunks include overlap and retain only timestamp segments emitted inside each non-overlapping core. `/transcribe_cluster` also accepts `model=ecapa|titanet`, `name_labels=true`, and `plot_embeddings=true`. Diarization requires `HUGGINGFACE_ACCESS_TOKEN` or `HF_TOKEN`; label naming requires `OPENAI_API_KEY`.
 
 The TCP protocol accepts JSONL `start`, base64 PCM16 `audio`, `end`, and `cancel` operations and emits `ready`, `started`, `partial`, `final`, and `error` events. Audio must be mono PCM16 at 16 kHz.
 
-### Legacy Parakeet code
+### Model environments
 
-`parakeet.py` and `client.py` remain for reference. NeMo 2.3 requires Transformers 4.51–4.52, while Nemotron requires Transformers 5.13 or newer, so Parakeet must run in a separate virtual environment and is intentionally excluded from the Nemotron `pyproject.toml` environment.
+`parakeet.py` and `client.py` remain for reference. NeMo 2.3 requires Transformers 4.51–4.52, while Nemotron requires Transformers 5.13 or newer. The resolvable project environment therefore contains Nemotron dependencies; run `parakeet_batch_server.py` from a separately prepared NeMo environment.
 
 ## Project Structure
 
-* `nemotron_stream_runner.py`: Persistent Nemotron model and native TCP streaming transport.
-* `nemotron_batch_api.py`: Media conversion, chunked inference, timestamps, diarization, clustering, and HTTP routes.
+* `nemotron_stream_runner.py`: Persistent Nemotron model, native TCP streaming, and public HTTP gateway.
+* `nemotron_batch_api.py`: Shared media/speaker utilities, local Nemotron batch fallback, and Parakeet proxy.
+* `parakeet_batch_server.py`: Internal disk-backed Parakeet batch worker.
 * `parakeet.py`: Legacy Parakeet CLI and FastAPI server.
 * `client.py`: Legacy Parakeet WebSocket example client.
 * `tests/`: Batch media, timestamp, speaker, and HTTP contract tests.
@@ -88,7 +102,7 @@ The main Python dependencies are managed via `pyproject.toml` and installed by `
 * `fastapi`, `uvicorn[standard]`, and `python-multipart` for HTTP uploads
 * `pyannote.audio` for diarization and ECAPA embeddings
 * `hdbscan` and `scikit-learn` for speaker clustering
-* NeMo is intentionally separate; install it only in a legacy Parakeet/Titanet environment
+* NeMo is intentionally installed in the separate Parakeet worker environment
 * `numpy`, `soundfile`, `pydub`, `websockets`, and `pyaudio`
 
 System-level dependencies, including CUDA and FFmpeg, are handled by the Nix environment defined in `flake.nix`.

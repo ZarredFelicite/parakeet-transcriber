@@ -4,12 +4,14 @@ import unittest
 import wave
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 from fastapi.testclient import TestClient
 
 from nemotron_batch_api import (
     BatchService,
+    ParakeetProxyBatchService,
     annotate_segments_with_speakers,
     cluster_embeddings,
     convert_media_to_wav,
@@ -22,6 +24,7 @@ from nemotron_batch_api import (
     token_timestamps_to_segments,
 )
 from nemotron_stream_runner import StreamingAudioSource
+from parakeet_batch_server import ParakeetBatchWorker
 
 
 def write_wav(
@@ -243,6 +246,88 @@ class BatchServiceTests(unittest.TestCase):
         self.assertEqual(len(segments), 3)
         self.assertAlmostEqual(segments[1]["start"], 1.1)
         self.assertAlmostEqual(segments[2]["end"], 2.2)
+
+
+class FakeParakeetModel:
+    def __init__(self):
+        self.calls = 0
+
+    def parameters(self):
+        yield SimpleNamespace(device="cpu")
+
+    def transcribe(self, _paths, *, timestamps):
+        self.calls += 1
+        self.last_timestamps = timestamps
+        return [
+            SimpleNamespace(
+                text="hello world",
+                timestamp={
+                    "segment": [
+                        {"start": 0.1, "end": 0.9, "segment": "hello world"}
+                    ]
+                },
+            )
+        ]
+
+
+class ParakeetWorkerTests(unittest.TestCase):
+    def test_disk_backed_chunks_have_absolute_timestamps(self):
+        model = FakeParakeetModel()
+        worker = ParakeetBatchWorker(
+            model=model,
+            segment_length_sec=1,
+            chunk_overlap_sec=0,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            wav_path = Path(directory) / "audio.wav"
+            write_wav(wav_path, seconds=2.2, sample_rate=16000, channels=1)
+            text, segments = worker._transcribe_wav_locked(
+                wav_path,
+                segment_length_sec=1,
+            )
+        self.assertEqual(model.calls, 3)
+        self.assertTrue(model.last_timestamps)
+        self.assertEqual(text, "hello world hello world hello world")
+        self.assertAlmostEqual(segments[1]["start"], 1.1)
+        self.assertAlmostEqual(segments[-1]["end"], 2.2)
+
+
+class ProxyResponse:
+    ok = True
+    status_code = 200
+    text = ""
+
+    def __init__(self, payload):
+        self.payload = payload
+
+    def json(self):
+        return self.payload
+
+
+class ProxyServiceTests(unittest.TestCase):
+    def test_parakeet_proxy_holds_nemotron_gpu_lease(self):
+        worker = FakeWorker()
+        service = ParakeetProxyBatchService(worker, "http://127.0.0.1:5003")
+        with tempfile.TemporaryDirectory() as directory:
+            media = Path(directory) / "sample.wav"
+            media.write_bytes(b"media")
+            response = ProxyResponse(
+                {
+                    "transcription": "from parakeet",
+                    "segments": [{"start": 0, "end": 1, "text": "from parakeet"}],
+                }
+            )
+            with patch("requests.post", return_value=response) as request:
+                text, segments = service.transcribe(media, language="en-US")
+        self.assertEqual(text, "from parakeet")
+        self.assertEqual(segments[0]["text"], "from parakeet")
+        self.assertEqual(worker.lease_count, 1)
+        self.assertTrue(request.call_args.args[0].endswith("/transcribe_timestamps"))
+
+    def test_parakeet_proxy_rejects_non_english_language(self):
+        service = ParakeetProxyBatchService(FakeWorker(), "http://127.0.0.1:5003")
+        with self.assertRaisesRegex(ValueError, "English only"):
+            service.transcribe("unused.wav", language="fr-FR")
 
 
 class HttpContractTests(unittest.TestCase):

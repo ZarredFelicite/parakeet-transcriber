@@ -799,9 +799,148 @@ class BatchService:
                 return payload
 
 
-def create_app(service: BatchService) -> Any:
-    """Create the HTTP API around a model-sharing batch service."""
-    app = FastAPI(title="Nemotron 3.5 ASR", version="1.0")
+class ParakeetProxyBatchService:
+    """Route batch work to an internal Parakeet worker under the GPU lease."""
+
+    model_name = "nvidia/parakeet-tdt-0.6b-v2"
+
+    def __init__(
+        self,
+        worker: Any,
+        backend_url: str,
+        *,
+        lock_timeout_sec: float = 30,
+        request_timeout_sec: float = 3600,
+    ) -> None:
+        self.worker = worker
+        self.backend_url = backend_url.rstrip("/")
+        self.lock_timeout_sec = lock_timeout_sec
+        self.request_timeout_sec = request_timeout_sec
+
+    @staticmethod
+    def _validate_language(language: str | None) -> None:
+        if language and language.lower() not in {
+            "en",
+            "en-us",
+            "en-gb",
+            "english",
+        }:
+            raise ValueError("The Parakeet batch model supports English only")
+
+    def _post(
+        self,
+        endpoint: str,
+        input_path: str | Path,
+        *,
+        params: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        import requests
+
+        path = Path(input_path)
+        try:
+            with self.worker.inference_lease(self.lock_timeout_sec):
+                with path.open("rb") as source:
+                    response = requests.post(
+                        f"{self.backend_url}{endpoint}",
+                        params=params,
+                        files={"audio_file": (path.name, source)},
+                        timeout=self.request_timeout_sec,
+                    )
+        except requests.RequestException as exc:
+            raise RuntimeError(f"Parakeet batch backend unavailable: {exc}") from exc
+
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = {"detail": response.text.strip() or "invalid backend response"}
+        if response.status_code == 503:
+            raise InferenceBusyError(str(payload.get("detail", "Parakeet worker is busy")))
+        if response.status_code == 400:
+            raise ValueError(str(payload.get("detail", "Invalid batch request")))
+        if not response.ok:
+            raise RuntimeError(
+                f"Parakeet batch backend returned HTTP {response.status_code}: "
+                f"{payload.get('detail', payload)}"
+            )
+        if not isinstance(payload, dict):
+            raise RuntimeError("Parakeet batch backend returned invalid JSON")
+        return payload
+
+    def backend_health(self) -> dict[str, Any]:
+        import requests
+
+        try:
+            response = requests.get(f"{self.backend_url}/health", timeout=1)
+            response.raise_for_status()
+            payload = response.json()
+            if isinstance(payload, dict):
+                return payload
+        except (requests.RequestException, ValueError):
+            pass
+        return {"status": "unavailable", "model": self.model_name}
+
+    @staticmethod
+    def _common_params(segment_length_sec: float | None) -> dict[str, Any]:
+        params: dict[str, Any] = {}
+        if segment_length_sec is not None:
+            params["segment_length_sec"] = segment_length_sec
+        return params
+
+    def transcribe(
+        self,
+        input_path: str | Path,
+        *,
+        language: str | None = None,
+        segment_length_sec: float | None = None,
+    ) -> tuple[str, list[dict[str, Any]]]:
+        self._validate_language(language)
+        payload = self._post(
+            "/transcribe_timestamps",
+            input_path,
+            params=self._common_params(segment_length_sec),
+        )
+        return str(payload.get("transcription", "")), list(payload.get("segments", []))
+
+    def transcribe_diarize(
+        self,
+        input_path: str | Path,
+        *,
+        language: str | None = None,
+        segment_length_sec: float | None = None,
+    ) -> list[dict[str, Any]]:
+        self._validate_language(language)
+        payload = self._post(
+            "/transcribe_diarize",
+            input_path,
+            params=self._common_params(segment_length_sec),
+        )
+        return list(payload.get("segments", []))
+
+    def transcribe_cluster(
+        self,
+        input_path: str | Path,
+        *,
+        model_type: str = "ecapa",
+        name_labels: bool = False,
+        plot_embeddings: bool = False,
+        language: str | None = None,
+        segment_length_sec: float | None = None,
+    ) -> dict[str, Any]:
+        self._validate_language(language)
+        params = self._common_params(segment_length_sec)
+        params.update(
+            {
+                "model": model_type,
+                "name_labels": str(name_labels).lower(),
+                "plot_embeddings": str(plot_embeddings).lower(),
+            }
+        )
+        return self._post("/transcribe_cluster", input_path, params=params)
+
+
+def create_app(service: Any) -> Any:
+    """Create the public HTTP API around a local or proxied batch service."""
+    app = FastAPI(title="Hybrid Nemotron and Parakeet ASR", version="1.0")
 
     async def protected_to_thread(callback: Callable[..., Any], *args: Any) -> Any:
         task = asyncio.create_task(asyncio.to_thread(callback, *args))
@@ -841,9 +980,22 @@ def create_app(service: BatchService) -> Any:
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
+        batch_health = (
+            await protected_to_thread(service.backend_health)
+            if hasattr(service, "backend_health")
+            else {
+                "status": "ok",
+                "model": getattr(service, "model_name", service.worker.args.model),
+            }
+        )
         return {
-            "status": "ok",
+            "status": "ok" if batch_health.get("status") == "ok" else "degraded",
             "model": service.worker.args.model,
+            "stream_model": service.worker.args.model,
+            "batch_model": batch_health.get(
+                "model", getattr(service, "model_name", service.worker.args.model)
+            ),
+            "batch_backend": batch_health.get("status", "unknown"),
             "device": str(service.worker.model.device),
             "stream_active": service.worker.active_id is not None,
             "inference_busy": service.worker.inference_busy,
