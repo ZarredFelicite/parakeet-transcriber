@@ -31,6 +31,30 @@ _EMBEDDING_MODELS: dict[str, Any] = {}
 _SPEAKER_MODEL_LOCK = threading.Lock()
 
 
+def _patch_pyannote_huggingface_hub() -> None:
+    """Translate pyannote 3.x's legacy Hub authentication keyword."""
+    import importlib
+    import inspect
+    from huggingface_hub import hf_hub_download
+
+    if "use_auth_token" in inspect.signature(hf_hub_download).parameters:
+        return
+
+    def compatible_download(*args: Any, **kwargs: Any) -> Any:
+        legacy_token = kwargs.pop("use_auth_token", None)
+        if legacy_token is not None and "token" not in kwargs:
+            kwargs["token"] = legacy_token
+        return hf_hub_download(*args, **kwargs)
+
+    for module_name in (
+        "pyannote.audio.core.model",
+        "pyannote.audio.core.pipeline",
+        "pyannote.audio.pipelines.speaker_verification",
+    ):
+        module = importlib.import_module(module_name)
+        module.hf_hub_download = compatible_download
+
+
 def convert_media_to_wav(
     input_path: str | Path,
     output_path: str | Path,
@@ -301,6 +325,7 @@ def _load_diarization_pipeline(device: Any) -> Any:
         from dotenv import load_dotenv
         from pyannote.audio import Pipeline
 
+        _patch_pyannote_huggingface_hub()
         load_dotenv()
         token = os.getenv("HUGGINGFACE_ACCESS_TOKEN") or os.getenv("HF_TOKEN")
         if not token:
@@ -326,6 +351,7 @@ def _load_embedding_model(model_type: str, device: Any) -> Any:
     with _SPEAKER_MODEL_LOCK:
         if model_type in _EMBEDDING_MODELS:
             return _EMBEDDING_MODELS[model_type]
+        _patch_pyannote_huggingface_hub()
         if model_type == "ecapa":
             from pyannote.audio.pipelines.speaker_verification import (
                 PretrainedSpeakerEmbedding,
