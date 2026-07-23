@@ -96,6 +96,7 @@ class FakeWorker:
         self.torch = SimpleNamespace(inference_mode=contextlib.nullcontext)
         self.args = SimpleNamespace(model="fake-nemotron")
         self.active_id = None
+        self.inference_busy = False
         self.lease_count = 0
 
     @contextlib.contextmanager
@@ -142,6 +143,16 @@ class MediaTests(unittest.TestCase):
             is_last=False,
         )
         self.assertEqual("".join(item["token"] for item in selected).strip(), "crossing")
+        final_selected = select_core_token_timestamps(
+            timestamps,
+            core_start=0.5,
+            core_end=1.5,
+            is_last=True,
+        )
+        self.assertEqual(
+            "".join(item["token"] for item in final_selected).strip(),
+            "crossing after",
+        )
 
     def test_token_timestamps_group_on_silence_and_punctuation(self):
         timestamps = [
@@ -228,9 +239,10 @@ class BatchServiceTests(unittest.TestCase):
                 language="en-US",
                 segment_length_sec=1,
             )
-        self.assertEqual(text, "hello world hello world")
-        self.assertEqual(len(segments), 2)
+        self.assertEqual(text, "hello world hello world hello world")
+        self.assertEqual(len(segments), 3)
         self.assertAlmostEqual(segments[1]["start"], 1.1)
+        self.assertAlmostEqual(segments[2]["end"], 2.2)
 
 
 class HttpContractTests(unittest.TestCase):

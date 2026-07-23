@@ -205,6 +205,10 @@ class NemotronWorker:
             self.writer = writer
         writer.emit(self.ready_event)
 
+    @property
+    def inference_busy(self) -> bool:
+        return self._inference_lock.locked()
+
     @contextmanager
     def inference_lease(self, timeout_sec: float) -> Iterator[None]:
         acquired = self._inference_lock.acquire(timeout=max(0.0, timeout_sec))

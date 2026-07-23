@@ -165,9 +165,9 @@ def select_core_token_timestamps(
         start = min(float(item.get("start", 0.0)) for item in word)
         end = max(float(item.get("end", start)) for item in word)
         midpoint = (start + end) / 2.0
-        in_core = midpoint >= core_start and (
-            midpoint < core_end or (is_last and midpoint <= core_end)
-        )
+        # Final RNNT emissions can extend slightly beyond physical audio due to
+        # decoder lookahead; retain every final-window word after its core start.
+        in_core = midpoint >= core_start and (is_last or midpoint < core_end)
         if in_core:
             selected.extend(word)
     return selected
@@ -801,6 +801,7 @@ def create_app(service: BatchService) -> Any:
             "model": service.worker.args.model,
             "device": str(service.worker.model.device),
             "stream_active": service.worker.active_id is not None,
+            "inference_busy": service.worker.inference_busy,
         }
 
     @app.post("/transcribe")
