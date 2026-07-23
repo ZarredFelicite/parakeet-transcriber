@@ -15,9 +15,13 @@ from nemotron_batch_api import (
     convert_media_to_wav,
     create_app,
     iter_wav_chunks,
+    iter_wav_windows,
     join_consecutive_segments_by_speaker,
+    knn_fill_noise_labels,
+    select_core_token_timestamps,
     token_timestamps_to_segments,
 )
+from nemotron_stream_runner import StreamingAudioSource
 
 
 def write_wav(
@@ -119,6 +123,26 @@ class MediaTests(unittest.TestCase):
             self.assertAlmostEqual(chunks[1][1], 0.75)
             self.assertAlmostEqual(chunks[2][2], 0.5, places=2)
 
+            windows = list(iter_wav_windows(normalized, 1.0, 0.25))
+            self.assertEqual(len(windows), 2)
+            self.assertAlmostEqual(windows[0].input_duration, 1.25)
+            self.assertAlmostEqual(windows[1].input_offset, 0.75)
+            self.assertAlmostEqual(windows[1].core_start, 0.25)
+
+    def test_overlap_core_keeps_whole_boundary_words(self):
+        timestamps = [
+            {"token": "before", "start": 0.1, "end": 0.2},
+            {"token": " crossing", "start": 0.4, "end": 0.8},
+            {"token": " after", "start": 1.6, "end": 1.8},
+        ]
+        selected = select_core_token_timestamps(
+            timestamps,
+            core_start=0.5,
+            core_end=1.5,
+            is_last=False,
+        )
+        self.assertEqual("".join(item["token"] for item in selected).strip(), "crossing")
+
     def test_token_timestamps_group_on_silence_and_punctuation(self):
         timestamps = [
             {"token": "Hello", "start": 0.2, "end": 0.3},
@@ -149,15 +173,53 @@ class SpeakerTests(unittest.TestCase):
         self.assertEqual(joined[0]["text"], "one two")
         self.assertEqual(len(joined[0]["segments"]), 2)
 
-    def test_cluster_empty_and_single(self):
+    def test_cluster_empty_single_and_small_input(self):
         self.assertEqual(cluster_embeddings([]), [])
         self.assertEqual(cluster_embeddings([np.ones(3)]), [0])
+        labels = cluster_embeddings(
+            [np.array([1.0, 0.0]), np.array([0.99, 0.01]), np.array([-1.0, 0.0])]
+        )
+        self.assertEqual(labels[0], labels[1])
+        self.assertNotEqual(labels[0], labels[2])
+
+    def test_distant_hdbscan_noise_remains_unknown(self):
+        embeddings = [np.array([1.0, 0.0]), np.array([-1.0, 0.0])]
+        self.assertEqual(knn_fill_noise_labels(embeddings, [0, -1]), [0, -1])
+        close = [np.array([1.0, 0.0]), np.array([0.9, 0.1])]
+        self.assertEqual(knn_fill_noise_labels(close, [0, -1]), [0, 0])
+
+
+class StreamingSourceTests(unittest.TestCase):
+    def test_consumed_audio_is_discarded_and_cancel_is_distinct(self):
+        source = StreamingAudioSource(queue_capacity=4)
+        maximum_buffer = 0
+        chunk_samples = 320
+        for index in range(100):
+            pcm = np.full(chunk_samples, index, dtype="<i2").tobytes()
+            source.add_pcm16(pcm)
+            result = source.slice(
+                index * chunk_samples,
+                (index + 1) * chunk_samples,
+                pad_final=False,
+            )
+            self.assertEqual(result.size, chunk_samples)
+            maximum_buffer = max(maximum_buffer, source._audio.size)
+        source.end()
+        self.assertIsNone(
+            source.slice(100 * chunk_samples, 101 * chunk_samples, pad_final=True)
+        )
+        self.assertLessEqual(maximum_buffer, chunk_samples * 2)
+        self.assertEqual(source.sample_count, 100 * chunk_samples)
+
+        cancelled = StreamingAudioSource()
+        cancelled.cancel()
+        self.assertTrue(cancelled.cancelled)
 
 
 class BatchServiceTests(unittest.TestCase):
     def test_long_wav_is_transcribed_in_chunks_with_absolute_timestamps(self):
         worker = FakeWorker()
-        service = BatchService(worker, segment_length_sec=1)
+        service = BatchService(worker, segment_length_sec=1, chunk_overlap_sec=0)
         with tempfile.TemporaryDirectory() as directory:
             wav_path = Path(directory) / "normalized.wav"
             write_wav(wav_path, seconds=2.2, sample_rate=16000, channels=1)
@@ -166,10 +228,9 @@ class BatchServiceTests(unittest.TestCase):
                 language="en-US",
                 segment_length_sec=1,
             )
-        self.assertEqual(text, "hello world hello world hello world")
-        self.assertEqual(len(segments), 3)
+        self.assertEqual(text, "hello world hello world")
+        self.assertEqual(len(segments), 2)
         self.assertAlmostEqual(segments[1]["start"], 1.1)
-        self.assertAlmostEqual(segments[2]["end"], 2.2)
 
 
 class HttpContractTests(unittest.TestCase):

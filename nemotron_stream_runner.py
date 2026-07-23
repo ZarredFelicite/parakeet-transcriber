@@ -24,6 +24,7 @@ import numpy as np
 from nemotron_batch_api import BatchService, InferenceBusyError, create_app
 
 DEFAULT_MODEL = "nvidia/nemotron-3.5-asr-streaming-0.6b"
+DEFAULT_MODEL_REVISION = "f3d333391852ba876df169dcc9ba902d25b6ab0b"
 _END = object()
 
 
@@ -42,12 +43,18 @@ class EventWriter:
 
 
 class StreamingAudioSource:
-    """Blocking PCM source that exposes the slices required by the HF processor."""
+    """Bounded blocking PCM source exposing absolute slices to the processor."""
 
-    def __init__(self) -> None:
-        self._chunks: queue.Queue[np.ndarray | object] = queue.Queue()
+    def __init__(self, queue_capacity: int = 128) -> None:
+        # A bounded queue applies TCP backpressure if inference falls behind.
+        self._chunks: queue.Queue[np.ndarray | object] = queue.Queue(
+            maxsize=queue_capacity
+        )
         self._audio = np.empty(0, dtype=np.float32)
+        self._audio_start = 0
+        self._received_samples = 0
         self._ended = False
+        self._cancelled = threading.Event()
 
     def add_pcm16(self, pcm: bytes) -> None:
         if len(pcm) % 2:
@@ -58,32 +65,52 @@ class StreamingAudioSource:
     def end(self) -> None:
         self._chunks.put(_END)
 
+    def cancel(self) -> None:
+        self._cancelled.set()
+        self.end()
+
     def _receive(self) -> None:
         item = self._chunks.get()
         if item is _END:
             self._ended = True
             return
         self._audio = np.concatenate((self._audio, item))
+        self._received_samples += int(item.size)
+
+    def _discard_before(self, absolute_index: int) -> None:
+        discard_count = min(
+            max(0, absolute_index - self._audio_start), self._audio.size
+        )
+        if discard_count:
+            self._audio = self._audio[discard_count:].copy()
+            self._audio_start += int(discard_count)
 
     def slice(self, start: int, end: int, *, pad_final: bool) -> np.ndarray | None:
-        """Return a fixed window, zero-padding negative context and final audio."""
+        """Return an absolute window, padding unavailable edge context with zero."""
         if end <= start:
             raise ValueError(f"Invalid audio slice {start}:{end}")
         required_end = max(0, end)
-        while self._audio.size < required_end and not self._ended:
+        while self._audio_start + self._audio.size < required_end and not self._ended:
             self._receive()
-        if self._audio.size < required_end and (not self._ended or not pad_final):
+        available_end = self._audio_start + int(self._audio.size)
+        if available_end < required_end and (not self._ended or not pad_final):
             return None
-        source_start = max(0, start)
-        source_end = min(max(0, end), self._audio.size)
-        if source_end <= source_start and self._ended and self._audio.size <= source_start:
+
+        source_start = max(0, start, self._audio_start)
+        source_end = min(max(0, end), available_end)
+        if source_end <= source_start and self._ended and available_end <= source_start:
             return None
+
         result = np.zeros(end - start, dtype=np.float32)
         if source_end > source_start:
             destination_start = source_start - start
-            result[destination_start : destination_start + source_end - source_start] = self._audio[
-                source_start:source_end
-            ]
+            local_start = source_start - self._audio_start
+            local_end = source_end - self._audio_start
+            result[destination_start : destination_start + source_end - source_start] = (
+                self._audio[local_start:local_end]
+            )
+        # Requested starts are monotonic; older samples cannot be needed again.
+        self._discard_before(max(0, start))
         return result
 
     @property
@@ -91,8 +118,12 @@ class StreamingAudioSource:
         return self._ended
 
     @property
+    def cancelled(self) -> bool:
+        return self._cancelled.is_set()
+
+    @property
     def sample_count(self) -> int:
-        return int(self._audio.size)
+        return self._received_samples
 
 
 class NemotronWorker:
@@ -116,7 +147,16 @@ class NemotronWorker:
         self.writer = writer
         self.args = args
         load_started = time.monotonic()
-        self.processor = AutoProcessor.from_pretrained(args.model)
+        model_revision = args.model_revision
+        if model_revision is None and args.model == DEFAULT_MODEL:
+            model_revision = DEFAULT_MODEL_REVISION
+        pretrained_kwargs = {
+            "revision": model_revision,
+            "local_files_only": args.local_files_only,
+        }
+        self.processor = AutoProcessor.from_pretrained(
+            args.model, **pretrained_kwargs
+        )
         supported = list(self.processor.supported_num_lookahead_tokens)
         if args.lookahead_tokens not in supported:
             raise ValueError(
@@ -125,9 +165,11 @@ class NemotronWorker:
         self.processor.set_num_lookahead_tokens(args.lookahead_tokens)
         # Streaming lookahead mutates processor state, so batch inference uses a
         # separate processor while sharing the expensive model weights.
-        self.batch_processor = AutoProcessor.from_pretrained(args.model)
+        self.batch_processor = AutoProcessor.from_pretrained(
+            args.model, **pretrained_kwargs
+        )
 
-        model_kwargs: dict[str, Any] = {}
+        model_kwargs: dict[str, Any] = dict(pretrained_kwargs)
         if args.dtype != "auto":
             model_kwargs["dtype"] = getattr(torch, args.dtype)
         if args.device == "auto":
@@ -145,6 +187,7 @@ class NemotronWorker:
         self.ready_event = {
             "event": "ready",
             "model": args.model,
+            "model_revision": model_revision,
             "device": str(self.model.device),
             "dtype": str(self.model.dtype),
             "sample_rate": int(self.processor.feature_extractor.sampling_rate),
@@ -210,7 +253,7 @@ class NemotronWorker:
         self._active_source(session_id).end()
 
     def cancel(self, session_id: str) -> None:
-        self._active_source(session_id).end()
+        self._active_source(session_id).cancel()
 
     def _run_session(
         self,
@@ -249,7 +292,7 @@ class NemotronWorker:
                 mel_frame_idx = int(processor.num_mel_frames_first_audio_chunk)
                 hop_length = int(processor.feature_extractor.hop_length)
                 n_fft = int(processor.feature_extractor.n_fft)
-                while True:
+                while not source.cancelled:
                     start_idx = mel_frame_idx * hop_length - n_fft // 2
                     end_idx = start_idx + int(processor.num_samples_per_audio_chunk)
                     chunk = source.slice(start_idx, end_idx, pad_final=True)
@@ -296,7 +339,7 @@ class NemotronWorker:
             started = time.monotonic()
             for delta in streamer:
                 transcript += delta
-                if delta:
+                if delta and not source.cancelled:
                     self.writer.emit(
                         {
                             "event": "partial",
@@ -309,14 +352,23 @@ class NemotronWorker:
             generation_thread.join()
             if generation_error:
                 raise generation_error[0]
-            self.writer.emit(
-                {
-                    "event": "final",
-                    "id": session_id,
-                    "text": transcript.strip(),
-                    "wall_s": time.monotonic() - started,
-                }
-            )
+            if source.cancelled:
+                self.writer.emit(
+                    {
+                        "event": "cancelled",
+                        "id": session_id,
+                        "wall_s": time.monotonic() - started,
+                    }
+                )
+            else:
+                self.writer.emit(
+                    {
+                        "event": "final",
+                        "id": session_id,
+                        "text": transcript.strip(),
+                        "wall_s": time.monotonic() - started,
+                    }
+                )
         except BaseException as exc:
             self.writer.emit(
                 {
@@ -336,6 +388,8 @@ class NemotronWorker:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument("--model-revision")
+    parser.add_argument("--local-files-only", action="store_true")
     parser.add_argument("--device", default="auto", help="Transformers device map: auto, cuda, cpu, etc.")
     parser.add_argument(
         "--dtype",
@@ -357,7 +411,13 @@ def parse_args() -> argparse.Namespace:
         "--segment-length",
         type=float,
         default=60,
-        help="Maximum batch ASR chunk length in seconds (default: 60)",
+        help="Non-overlapping batch core length in seconds (default: 60)",
+    )
+    parser.add_argument(
+        "--chunk-overlap",
+        type=float,
+        default=2,
+        help="Context added around each long-file batch boundary (default: 2)",
     )
     parser.add_argument("--batch-language", default="en-US")
     parser.add_argument(
@@ -412,7 +472,7 @@ def handle_commands(
                     "message": f"{type(exc).__name__}: {exc}",
                 }
             )
-    if worker.source is not None:
+    if worker.source is not None and not worker.source.cancelled:
         worker.source.end()
     if worker.session_thread is not None:
         worker.session_thread.join(timeout=30)
@@ -438,7 +498,18 @@ def serve(worker: NemotronWorker, listen: str) -> int:
                     reader = connection.makefile("r", encoding="utf-8")
                     writer_stream = connection.makefile("w", encoding="utf-8")
                     try:
-                        worker.attach(EventWriter(writer_stream))
+                        transport_writer = EventWriter(writer_stream)
+                        try:
+                            worker.attach(transport_writer)
+                        except RuntimeError as exc:
+                            transport_writer.emit(
+                                {
+                                    "event": "error",
+                                    "fatal": False,
+                                    "message": str(exc),
+                                }
+                            )
+                            continue
                         handle_commands(worker, reader, persistent=True)
                     finally:
                         reader.close()
@@ -468,6 +539,7 @@ def main() -> int:
         service = BatchService(
             worker,
             segment_length_sec=args.segment_length,
+            chunk_overlap_sec=args.chunk_overlap,
             language=args.batch_language,
             lock_timeout_sec=args.batch_wait_timeout,
             media_timeout_sec=args.media_timeout,

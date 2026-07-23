@@ -12,7 +12,7 @@ import threading
 import uuid
 import wave
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, NamedTuple
 
 from fastapi import FastAPI, File, HTTPException, Query, UploadFile
 import numpy as np
@@ -84,32 +84,93 @@ def convert_media_to_wav(
     return output
 
 
-def iter_wav_chunks(
+class WavWindow(NamedTuple):
+    audio: np.ndarray
+    input_offset: float
+    input_duration: float
+    core_start: float
+    core_end: float
+    is_last: bool
+
+
+def iter_wav_windows(
     wav_path: str | Path,
     segment_length_sec: float,
-) -> Iterator[tuple[np.ndarray, float, float]]:
-    """Yield normalized float32 audio, absolute start, and duration from a WAV."""
+    overlap_sec: float = 0.0,
+) -> Iterator[WavWindow]:
+    """Yield overlapping input windows with non-overlapping local core regions."""
     if segment_length_sec <= 0:
         raise ValueError("segment_length_sec must be greater than zero")
+    if overlap_sec < 0:
+        raise ValueError("overlap_sec cannot be negative")
 
     with wave.open(str(wav_path), "rb") as source:
         channels = source.getnchannels()
         sample_width = source.getsampwidth()
         sample_rate = source.getframerate()
+        total_frames = source.getnframes()
         if channels != 1 or sample_width != 2:
             raise MediaProcessingError("Expected mono PCM16 WAV after conversion")
 
-        frames_per_chunk = max(1, int(round(sample_rate * segment_length_sec)))
-        frame_offset = 0
-        while True:
-            pcm = source.readframes(frames_per_chunk)
-            if not pcm:
-                break
-            samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
-            start = frame_offset / float(sample_rate)
-            duration = samples.size / float(sample_rate)
-            yield samples, start, duration
-            frame_offset += samples.size
+        core_frames = max(1, int(round(sample_rate * segment_length_sec)))
+        overlap_frames = int(round(sample_rate * overlap_sec))
+        for core_start_frame in range(0, total_frames, core_frames):
+            core_end_frame = min(total_frames, core_start_frame + core_frames)
+            input_start_frame = max(0, core_start_frame - overlap_frames)
+            input_end_frame = min(total_frames, core_end_frame + overlap_frames)
+            source.setpos(input_start_frame)
+            pcm = source.readframes(input_end_frame - input_start_frame)
+            audio = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
+            yield WavWindow(
+                audio=audio,
+                input_offset=input_start_frame / float(sample_rate),
+                input_duration=audio.size / float(sample_rate),
+                core_start=(core_start_frame - input_start_frame) / float(sample_rate),
+                core_end=(core_end_frame - input_start_frame) / float(sample_rate),
+                is_last=core_end_frame == total_frames,
+            )
+
+
+def iter_wav_chunks(
+    wav_path: str | Path,
+    segment_length_sec: float,
+) -> Iterator[tuple[np.ndarray, float, float]]:
+    """Yield non-overlapping audio chunks (compatibility wrapper)."""
+    for window in iter_wav_windows(wav_path, segment_length_sec):
+        yield window.audio, window.input_offset, window.input_duration
+
+
+def select_core_token_timestamps(
+    timestamps: list[dict[str, Any]],
+    *,
+    core_start: float,
+    core_end: float,
+    is_last: bool,
+) -> list[dict[str, Any]]:
+    """Keep whole decoded words whose emission midpoint belongs to this core."""
+    words: list[list[dict[str, Any]]] = []
+    current: list[dict[str, Any]] = []
+    for item in timestamps:
+        token = str(item.get("token", ""))
+        if current and token[:1].isspace():
+            words.append(current)
+            current = []
+        if token:
+            current.append(item)
+    if current:
+        words.append(current)
+
+    selected: list[dict[str, Any]] = []
+    for word in words:
+        start = min(float(item.get("start", 0.0)) for item in word)
+        end = max(float(item.get("end", start)) for item in word)
+        midpoint = (start + end) / 2.0
+        in_core = midpoint >= core_start and (
+            midpoint < core_end or (is_last and midpoint <= core_end)
+        )
+        if in_core:
+            selected.extend(word)
+    return selected
 
 
 def token_timestamps_to_segments(
@@ -334,14 +395,26 @@ def cluster_embeddings(embeddings: list[np.ndarray]) -> list[int]:
     if len(embeddings) <= 1:
         return [0] * len(embeddings)
 
+    embedding_array = np.vstack(embeddings)
+    if len(embeddings) < 5:
+        from sklearn.cluster import AgglomerativeClustering
+
+        return AgglomerativeClustering(
+            n_clusters=None,
+            distance_threshold=0.35,
+            metric="cosine",
+            linkage="average",
+        ).fit_predict(embedding_array).tolist()
+
     import hdbscan
 
+    min_cluster_size = max(2, min(5, len(embeddings) // 3))
     labels = hdbscan.HDBSCAN(
-        min_cluster_size=min(5, len(embeddings)),
-        min_samples=min(2, len(embeddings) - 1),
+        min_cluster_size=min_cluster_size,
+        min_samples=min(2, min_cluster_size - 1),
         metric="euclidean",
         cluster_selection_method="eom",
-    ).fit_predict(np.vstack(embeddings))
+    ).fit_predict(embedding_array)
     return labels.tolist()
 
 
@@ -349,35 +422,38 @@ def knn_fill_noise_labels(
     embeddings: list[np.ndarray],
     labels: list[int],
     *,
-    k: int = 5,
-    distance_threshold: float = 2.0,
+    min_cosine_similarity: float = 0.65,
 ) -> list[int]:
+    """Assign HDBSCAN noise only when it is close to a cluster centroid."""
     if not embeddings:
         return []
 
-    from sklearn.neighbors import NearestNeighbors
-
     embedding_array = np.vstack(embeddings)
     label_array = np.asarray(labels)
-    core_mask = label_array != -1
-    noise_mask = label_array == -1
-    if core_mask.sum() == 0 or noise_mask.sum() == 0:
+    cluster_ids = sorted(set(label_array.tolist()) - {-1})
+    noise_indices = np.where(label_array == -1)[0]
+    if not cluster_ids or noise_indices.size == 0:
         return label_array.tolist()
 
-    core_embeddings = embedding_array[core_mask]
-    core_labels = label_array[core_mask]
-    neighbors = NearestNeighbors(
-        n_neighbors=min(k, core_embeddings.shape[0]), metric="euclidean"
-    ).fit(core_embeddings)
-    distances, indices = neighbors.kneighbors(embedding_array[noise_mask])
+    centroids: dict[int, np.ndarray] = {}
+    for cluster_id in cluster_ids:
+        centroid = embedding_array[label_array == cluster_id].mean(axis=0)
+        norm = np.linalg.norm(centroid)
+        centroids[cluster_id] = centroid / norm if norm > 0 else centroid
 
     result = label_array.copy()
-    noise_indices = np.where(noise_mask)[0]
-    for target, distance_row, index_row in zip(noise_indices, distances, indices):
-        if distance_row.mean() <= distance_threshold:
-            votes = core_labels[index_row]
-            values, counts = np.unique(votes, return_counts=True)
-            result[target] = values[counts.argmax()]
+    for index in noise_indices:
+        vector = embedding_array[index]
+        norm = np.linalg.norm(vector)
+        if norm > 0:
+            vector = vector / norm
+        similarities = {
+            cluster_id: float(np.dot(vector, centroid))
+            for cluster_id, centroid in centroids.items()
+        }
+        best_cluster = max(similarities, key=similarities.get)
+        if similarities[best_cluster] >= min_cosine_similarity:
+            result[index] = best_cluster
     return result.tolist()
 
 
@@ -409,17 +485,9 @@ def save_embedding_projection_plot(
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     from sklearn.decomposition import PCA
-    from sklearn.manifold import TSNE
 
     embedding_array = np.vstack(embeddings)
-    if len(embeddings) >= 4:
-        coordinates = TSNE(
-            n_components=2,
-            perplexity=min(30, len(embeddings) - 1),
-            random_state=0,
-        ).fit_transform(embedding_array)
-    else:
-        coordinates = PCA(n_components=2).fit_transform(embedding_array)
+    coordinates = PCA(n_components=2).fit_transform(embedding_array)
 
     figure = plt.figure(figsize=(6, 6))
     color_map = plt.get_cmap("tab10")
@@ -461,7 +529,7 @@ def replace_speaker_ids_with_names(
         "https://api.openai.com/v1/chat/completions",
         headers={"Authorization": f"Bearer {api_key}"},
         json={
-            "model": "gpt-o4-mini",
+            "model": "o4-mini",
             "messages": [
                 {
                     "role": "system",
@@ -494,6 +562,7 @@ class BatchService:
         worker: Any,
         *,
         segment_length_sec: float = 60,
+        chunk_overlap_sec: float = 2,
         language: str = "en-US",
         lock_timeout_sec: float = 30,
         media_timeout_sec: float = 3600,
@@ -501,6 +570,7 @@ class BatchService:
     ) -> None:
         self.worker = worker
         self.segment_length_sec = segment_length_sec
+        self.chunk_overlap_sec = chunk_overlap_sec
         self.language = language
         self.lock_timeout_sec = lock_timeout_sec
         self.media_timeout_sec = media_timeout_sec
@@ -528,9 +598,10 @@ class BatchService:
         transcripts: list[str] = []
         segments: list[dict[str, Any]] = []
 
-        for audio, offset, duration in iter_wav_chunks(wav_path, segment_length_sec):
+        overlap = min(self.chunk_overlap_sec, segment_length_sec / 2.0)
+        for window in iter_wav_windows(wav_path, segment_length_sec, overlap):
             inputs = processor(
-                audio,
+                window.audio,
                 sampling_rate=sample_rate,
                 language=language,
                 return_tensors="pt",
@@ -542,12 +613,6 @@ class BatchService:
                     max_new_tokens=self.max_new_tokens,
                 )
 
-            decoded = processor.decode(output.sequences, skip_special_tokens=True)
-            text = decoded[0] if isinstance(decoded, list) else str(decoded)
-            text = text.strip()
-            if text:
-                transcripts.append(text)
-
             durations = getattr(output, "durations", None)
             if durations is not None:
                 _, timestamp_batches = processor.decode(
@@ -555,18 +620,37 @@ class BatchService:
                     durations=durations,
                     skip_special_tokens=True,
                 )
-                token_timestamps = timestamp_batches[0] if timestamp_batches else []
+                all_timestamps = timestamp_batches[0] if timestamp_batches else []
+                token_timestamps = select_core_token_timestamps(
+                    all_timestamps,
+                    core_start=window.core_start,
+                    core_end=window.core_end,
+                    is_last=window.is_last,
+                )
+                text = "".join(
+                    str(item.get("token", "")) for item in token_timestamps
+                ).strip()
                 chunk_segments = token_timestamps_to_segments(
                     token_timestamps,
-                    absolute_offset=offset,
-                    audio_duration=duration,
+                    absolute_offset=window.input_offset,
+                    audio_duration=window.input_duration,
                 )
             else:
-                chunk_segments = []
-            if not chunk_segments and text:
+                decoded = processor.decode(
+                    output.sequences, skip_special_tokens=True
+                )
+                text = decoded[0] if isinstance(decoded, list) else str(decoded)
+                text = text.strip()
                 chunk_segments = [
-                    {"start": offset, "end": offset + duration, "text": text}
-                ]
+                    {
+                        "start": window.input_offset + window.core_start,
+                        "end": window.input_offset + window.core_end,
+                        "text": text,
+                    }
+                ] if text else []
+
+            if text:
+                transcripts.append(text)
             segments.extend(chunk_segments)
 
         return " ".join(transcripts).strip(), segments
@@ -617,6 +701,7 @@ class BatchService:
         *,
         model_type: str = "ecapa",
         name_labels: bool = False,
+        plot_embeddings: bool = False,
         language: str | None = None,
         segment_length_sec: float | None = None,
     ) -> dict[str, Any]:
@@ -649,7 +734,7 @@ class BatchService:
                     joined = replace_speaker_ids_with_names(joined)
 
                 plot_path: str | None = None
-                if embeddings:
+                if plot_embeddings and embeddings:
                     candidate = Path("/tmp") / (
                         f"embedding_projection_{uuid.uuid4().hex[:8]}.png"
                     )
@@ -673,6 +758,16 @@ def create_app(service: BatchService) -> Any:
     """Create the HTTP API around a model-sharing batch service."""
     app = FastAPI(title="Nemotron 3.5 ASR", version="1.0")
 
+    async def protected_to_thread(callback: Callable[..., Any], *args: Any) -> Any:
+        task = asyncio.create_task(asyncio.to_thread(callback, *args))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # Keep upload/temp-file lifetime valid until non-cancellable native
+            # work (ffmpeg, CUDA, pyannote) actually finishes.
+            await task
+            raise
+
     async def run_upload(
         audio_file: UploadFile,
         operation: Callable[[Path], Any],
@@ -686,8 +781,8 @@ def create_app(service: BatchService) -> Any:
                     with input_path.open("wb") as destination:
                         shutil.copyfileobj(audio_file.file, destination)
 
-                await asyncio.to_thread(save_upload)
-                return await asyncio.to_thread(operation, input_path)
+                await protected_to_thread(save_upload)
+                return await protected_to_thread(operation, input_path)
         except InferenceBusyError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         except (ValueError, MediaProcessingError) as exc:
@@ -761,6 +856,7 @@ def create_app(service: BatchService) -> Any:
         audio_file: UploadFile = File(...),
         model: str = Query("ecapa", pattern="^(ecapa|titanet)$"),
         name_labels: bool = Query(False),
+        plot_embeddings: bool = Query(False),
         language: str | None = Query(None),
         segment_length_sec: float | None = Query(None, gt=0, le=600),
     ) -> dict[str, Any]:
@@ -770,6 +866,7 @@ def create_app(service: BatchService) -> Any:
                 path,
                 model_type=model,
                 name_labels=name_labels,
+                plot_embeddings=plot_embeddings,
                 language=language,
                 segment_length_sec=segment_length_sec,
             ),

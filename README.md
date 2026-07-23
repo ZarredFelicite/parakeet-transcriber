@@ -48,10 +48,11 @@ python nemotron_stream_runner.py \
   --listen 0.0.0.0:5002 \
   --http-listen 0.0.0.0:5001 \
   --lookahead-tokens 0 \
-  --segment-length 60
+  --segment-length 60 \
+  --chunk-overlap 2
 ```
 
-The equivalent flake app is `nix run .#nemotron`. Do not use multiple Uvicorn workers: each worker would load another model. One streaming or HTTP GPU job runs at a time; waiting HTTP jobs return `503` after `--batch-wait-timeout`.
+Inside `nix develop`, `start-nemotron` runs the same defaults and forwards additional arguments. Do not use multiple Uvicorn workers: each worker would load another model. One streaming or HTTP GPU job runs at a time; waiting HTTP jobs return `503` after `--batch-wait-timeout`.
 
 HTTP uploads use multipart field `audio_file`:
 
@@ -62,7 +63,7 @@ curl -F 'audio_file=@meeting.mkv' http://localhost:5001/transcribe_diarize
 curl -F 'audio_file=@meeting.wav' 'http://localhost:5001/transcribe_cluster?model=ecapa'
 ```
 
-Optional query parameters are `language` and `segment_length_sec`. `/transcribe_cluster` also accepts `model=ecapa|titanet` and `name_labels=true`. Diarization requires `HUGGINGFACE_ACCESS_TOKEN` or `HF_TOKEN`; label naming requires `OPENAI_API_KEY`.
+Optional query parameters are `language` and `segment_length_sec`. Long-file chunks include overlap and retain only whole words emitted inside each non-overlapping core, avoiding duplicated or cut boundary words. `/transcribe_cluster` also accepts `model=ecapa|titanet`, `name_labels=true`, and `plot_embeddings=true`. Diarization requires `HUGGINGFACE_ACCESS_TOKEN` or `HF_TOKEN`; label naming requires `OPENAI_API_KEY`.
 
 The TCP protocol accepts JSONL `start`, base64 PCM16 `audio`, `end`, and `cancel` operations and emits `ready`, `started`, `partial`, `final`, and `error` events. Audio must be mono PCM16 at 16 kHz.
 
@@ -172,7 +173,7 @@ The Nix environment provides all necessary dependencies. However, if you run the
 
 The main Python dependencies are managed via `pyproject.toml` and installed by `uv` within the Nix development shell:
 
-* `torch` and `transformers>=5.13.0` for Nemotron
+* `torch` and the tested `transformers==5.14.1` for Nemotron
 * `fastapi`, `uvicorn[standard]`, and `python-multipart` for HTTP uploads
 * `pyannote.audio` for diarization and ECAPA embeddings
 * `hdbscan` and `scikit-learn` for speaker clustering

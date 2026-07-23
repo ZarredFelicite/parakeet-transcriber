@@ -53,7 +53,8 @@
           python nemotron_stream_runner.py \
             --listen 0.0.0.0:5002 \
             --http-listen 0.0.0.0:5001 \
-            --lookahead-tokens 0
+            --lookahead-tokens 0 \
+            "$@"
         '';
 
         libPath = pkgs.lib.makeLibraryPath buildInputs;
@@ -91,9 +92,6 @@
 
           '';
         };
-        apps = {
-          parakeet = { type = "app"; program = "${startParakeet}/bin/start-parakeet"; };
-          nemotron = { type = "app"; program = "${startNemotron}/bin/start-nemotron"; };
-        };
+        apps.parakeet = { type = "app"; program = "${startParakeet}/bin/start-parakeet"; };
       });
 }
